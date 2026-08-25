@@ -23,6 +23,7 @@ public class OPGGService {
 
     public JsonNode getSummonerStats(String region, String gameName, String tagLine) {
         JsonNode response = opggClient.getSummonerProfile(region, gameName, tagLine);
+        
         String profile = response.path("result")
                 .path("content")
                 .path(0)
@@ -32,17 +33,16 @@ public class OPGGService {
         if (profile.isBlank()) {
             throw new IllegalStateException("OP.GG returned an empty summoner profile");
         }
-
         Matcher levelMatcher = Pattern.compile(
-                "Summoner\\((?:[^,]*,){9}(\\d+),")
-                .matcher(profile);
+            "Summoner\\((?:[^,]*,){9,10}(\\d+),")
+            .matcher(profile);
         Matcher soloRankMatcher = Pattern.compile(
                 "LeagueStat\\(\"SOLORANKED\",TierInfo\\(\"([^\"]+)\",(\\d+),(\\d+),[^)]*\\),(\\d+),(\\d+),")
                 .matcher(profile);
         Matcher championMatcher = Pattern.compile(
                 "MostChampions\\(\"RANKED\",[^\\[]*\\[ChampionStat\\([^)]*,\"([^\"]+)\"\\)")
                 .matcher(profile);
-
+                System.out.println(response);
         if (!levelMatcher.find() || !soloRankMatcher.find() || !championMatcher.find()) {
             throw new IllegalStateException("OP.GG returned an unexpected summoner profile format");
         }
