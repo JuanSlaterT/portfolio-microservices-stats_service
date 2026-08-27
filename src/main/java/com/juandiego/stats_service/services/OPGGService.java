@@ -6,6 +6,8 @@ import java.util.regex.Pattern;
 import org.springframework.stereotype.Service;
 
 import com.juandiego.stats_service.clients.OPGGClient;
+import com.juandiego.stats_service.exceptions.OPGGServiceUnavailableException;
+import com.juandiego.stats_service.exceptions.ProviderFailureType;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -13,6 +15,8 @@ import tools.jackson.databind.node.ObjectNode;
 
 @Service
 public class OPGGService {
+    private static final String OPERATION_SUMMONER_PROFILE = "getSummonerProfile";
+
     private final JsonMapper jsonMapper;
     private final OPGGClient opggClient;
 
@@ -31,7 +35,7 @@ public class OPGGService {
                 .asText();
 
         if (profile.isBlank()) {
-            throw new IllegalStateException("OP.GG returned an empty summoner profile");
+            throw unexpectedResponse("summoner profile is empty");
         }
         Matcher levelMatcher = Pattern.compile(
             "Summoner\\((?:[^,]*,){9,10}(\\d+),")
@@ -42,9 +46,8 @@ public class OPGGService {
         Matcher championMatcher = Pattern.compile(
                 "MostChampions\\(\"RANKED\",[^\\[]*\\[ChampionStat\\([^)]*,\"([^\"]+)\"\\)")
                 .matcher(profile);
-                System.out.println(response);
         if (!levelMatcher.find() || !soloRankMatcher.find() || !championMatcher.find()) {
-            throw new IllegalStateException("OP.GG returned an unexpected summoner profile format");
+            throw unexpectedResponse("summoner profile format is unexpected");
         }
 
         int level = Integer.parseInt(levelMatcher.group(1));
@@ -63,7 +66,7 @@ public class OPGGService {
             case 2 -> "II";
             case 3 -> "III";
             case 4 -> "IV";
-            default -> throw new IllegalStateException("OP.GG returned an invalid rank division");
+            default -> throw unexpectedResponse("rank division is invalid");
         };
 
         ObjectNode stats = jsonMapper.createObjectNode();
@@ -75,5 +78,14 @@ public class OPGGService {
         stats.put("winRate", winRate);
         stats.put("mostPlayedChampion", championMatcher.group(1));
         return stats;
+    }
+
+    private OPGGServiceUnavailableException unexpectedResponse(String detail) {
+        return new OPGGServiceUnavailableException(
+                OPERATION_SUMMONER_PROFILE,
+                ProviderFailureType.INVALID_RESPONSE,
+                null,
+                "OP.GG returned an invalid response",
+                new IllegalStateException(detail));
     }
 }

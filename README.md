@@ -82,6 +82,7 @@ Nginx and `stats-service` do not share a Docker network. Therefore, Nginx cannot
 | Spring Boot 4.1.0 | Bootstrap, configuration, and embedded server |
 | Spring Web MVC | REST controller and servlet API |
 | Spring `RestClient` | Synchronous HTTP client for OP.GG and HenrikDev |
+| Resilience4j 2.4.0 | Provider retry and circuit-breaker policies |
 | Jackson 3 (`tools.jackson`) | JSON trees and streaming parsing |
 | Spring Boot Actuator | Health endpoints |
 | Spring Cloud 2025.1.2 | BOM imported by Maven |
@@ -96,6 +97,7 @@ src/main/java/com/juandiego/stats_service/
 ├── clients/       # Requests to OP.GG and HenrikDev
 ├── controllers/   # HTTP API
 ├── exceptions/    # Provider-unavailability exceptions
+├── resilience/    # Provider timeout, retry, and circuit-breaker policy
 ├── responses/     # Internal records
 ├── services/      # Transformation and aggregation
 └── utils/         # MediaType utility; unused by the current flow
@@ -210,22 +212,54 @@ The flow invoked by the controller uses:
 - MMR: `region=na`, `platform=PC`, `gameName=Jennly1510`, `tagLine=LAN`.
 - Matches: the same values, with `mode=competitive` and `size=20`.
 
-The three requests are started concurrently using `CompletableFuture` and a virtual-thread `ExecutorService`. If one fails, the service attempts to cancel the others and propagates the cause.
+The three requests are started concurrently using `CompletableFuture` and a virtual-thread `ExecutorService`. The logging MDC is propagated to those tasks so provider events retain the request correlation ID. If one fails, the service attempts to cancel the others and propagates the cause.
 
 The match history is processed with a streaming JSON parser. For every match, the client finds the player name and tag case-insensitively, discards other players, and requires non-negative values for agent, kills, deaths, headshots, bodyshots, and legshots. `HenrikDevService` then aggregates the matches and calculates K/D, headshot percentage, and main agent.
 
 ### Timeouts, retries, and errors
 
-The repository contains no explicit configuration for:
+Each provider has an isolated JDK HTTP client and Resilience4j policy:
 
-- Connection or read timeouts.
-- Retries.
-- A circuit breaker.
-- Cache or fallback behavior.
-- Rate limiting.
-- `@ControllerAdvice` or handlers that convert exceptions into a custom error contract.
+| Behavior | OP.GG default | HenrikDev default |
+| --- | --- | --- |
+| Connection timeout | 2 seconds | 2 seconds |
+| Read timeout | 8 seconds | 5 seconds |
+| Attempts | 2 total: initial call plus at most one retry | 2 total: initial call plus at most one retry |
+| Retry delay | Exponential backoff from 200 ms, multiplier 2, with 50% jitter | Same |
+| Circuit window | Last 10 logical calls, evaluated after at least 5 | Same |
+| Opening threshold | 50% failures | 50% failures |
+| Open state | 30 seconds, then 2 half-open trial calls | Same |
 
-Network-access errors represented by `ResourceAccessException` are wrapped in `OPGGServiceUnavailableException` or `HenrikDevServiceUnavailableException`. Other HTTP and parsing errors propagate as `RestClient` exceptions or `IllegalStateException`. Without a custom handler, Spring processes these failures as server errors.
+Retries apply only to network unavailability, timeouts, HTTP `408`, and provider `5xx` responses. Invalid payloads, `429`, and other `4xx` responses are not retried. OP.GG uses `POST`, but its configured JSON-RPC operation is a read-only lookup and is intentionally treated as retryable for the listed transient failures. The circuit breaker wraps the complete retry sequence, so one incoming operation contributes one circuit result instead of one result per attempt. There is no fallback, partial response, cache, or rate limiter.
+
+Both provider clients now convert failures into a shared `ProviderServiceException` contract. `ProviderExceptionHandler` maps the failure type to a stable API status and code:
+
+| Failure type | API status | Error code | Meaning |
+| --- | --- | --- | --- |
+| `UNAVAILABLE` | `503 Service Unavailable` | `PROVIDER_UNAVAILABLE` | Network access failed for a reason other than a recognized timeout |
+| `TIMEOUT` | `504 Gateway Timeout` | `PROVIDER_TIMEOUT` | The provider request timed out |
+| `CIRCUIT_OPEN` | `503 Service Unavailable` | `PROVIDER_CIRCUIT_OPEN` | Calls are rejected locally while the provider circuit is open |
+| `UPSTREAM_ERROR` | `502 Bad Gateway` | `PROVIDER_UPSTREAM_ERROR` | The provider returned an HTTP error; `upstreamStatus` contains its status |
+| `INVALID_RESPONSE` | `502 Bad Gateway` | `PROVIDER_INVALID_RESPONSE` | The provider returned a missing, malformed, or semantically invalid response |
+
+The response is JSON and contains `timestamp`, `status`, `error`, `code`, `message`, `provider`, `operation`, `upstreamStatus`, `path`, and `correlationId`. For example:
+
+```json
+{
+  "timestamp": "2026-08-25T23:30:00Z",
+  "status": 502,
+  "error": "Bad Gateway",
+  "code": "PROVIDER_UPSTREAM_ERROR",
+  "message": "HenrikDev returned an error response",
+  "provider": "henrikdev",
+  "operation": "getMmr",
+  "upstreamStatus": 429,
+  "path": "/api/stats",
+  "correlationId": "4af89d5e-9a6e-4d38-a9f2-7e272df65b62"
+}
+```
+
+Every request accepts an optional `X-Correlation-ID` header. Safe values of at most 128 characters are reused; otherwise, the service generates a UUID. The selected value is returned in the same response header, included in error responses, and added to the logging MDC.
 
 ## Environment variables
 
@@ -235,8 +269,25 @@ Network-access errors represented by `ResourceAccessException` are wrapped in `O
 | `SERVICES_HENRIKDEV_URL` | Yes | No | HenrikDev base URL |
 | `HENRIKDEV_API_KEY` | Yes | **Yes** | Value sent unchanged in HenrikDev's `Authorization` header |
 | `PORT` | No | No | Overrides the internal port; defaults to `8082` |
+| `LOGGING_STRUCTURED_FORMAT_CONSOLE` | No | No | Console log format; defaults to `logstash`; set an empty value to use the standard text format locally |
 
 The three variables supplied by Terraform's `stats_environment` match the properties required by Spring exactly. Terraform does not supply `PORT`, which is compatible because the application defaults to `8082`.
+
+The resilience defaults can be overridden through Spring properties under `services.<provider>.resilience`. Spring Boot also accepts their standard environment-variable equivalents.
+
+| Property suffix | OP.GG | HenrikDev |
+| --- | --- | --- |
+| `connect-timeout` | `2s` | `2s` |
+| `read-timeout` | `8s` | `5s` |
+| `retry.max-attempts` | `2` | `2` |
+| `retry.initial-delay` | `200ms` | `200ms` |
+| `retry.multiplier` | `2.0` | `2.0` |
+| `retry.jitter` | `0.5` | `0.5` |
+| `circuit-breaker.sliding-window-size` | `10` | `10` |
+| `circuit-breaker.minimum-number-of-calls` | `5` | `5` |
+| `circuit-breaker.failure-rate-threshold` | `50.0` | `50.0` |
+| `circuit-breaker.open-state-duration` | `30s` | `30s` |
+| `circuit-breaker.half-open-permitted-calls` | `2` | `2` |
 
 Example configuration without real values:
 
@@ -245,9 +296,10 @@ SERVICES_OPGG_URL=https://replace-me.example
 SERVICES_HENRIKDEV_URL=https://replace-me.example
 HENRIKDEV_API_KEY=<secret>
 PORT=8082
+LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash
 ```
 
-The included VS Code launch profile can read a `.env` file, but `.gitignore` currently does not exclude `.env`. Never store or commit a real credential in the repository.
+The included VS Code launch profile can read a `.env` file, and `.gitignore` excludes it. Still, never store or commit a real credential in the repository.
 
 ## Local development
 
@@ -316,15 +368,18 @@ Verified status of the current test suite:
 
 | Test | Status | Detail |
 | --- | --- | --- |
-| `HenrikDevClientTests` | Passes | Verifies the matches URL, `Authorization` header, and parsing of the requested player |
-| `HenrikDevServiceTests` | Fails | The test stubs `size=5`, while the service requests `size=20`; the mock does not return the expected data and the first observable assertion receives `kd=0.0` instead of `1.17` |
-| `StatsServiceApplicationTests` | Error | Its `com.juandiego.language_service.stats_service` package cannot discover `StatsServiceApplication`, which is under `com.juandiego.stats_service` |
+| `HenrikDevClientTests` | Passes | Verifies match parsing plus HenrikDev HTTP-error and malformed-payload classification |
+| `OPGGClientTests` | Passes | Verifies retryable HTTP errors and rejection without another provider call when the circuit is open |
+| `ProviderResiliencePolicyTests` | Passes | Verifies selective retry, no retry for `429`, and the configured circuit threshold |
+| `ProviderExceptionHandlerTests` | Passes | Verifies the JSON error contract, correlation header, and unsafe-ID replacement |
+| `HenrikDevServiceTests` | Passes | Verifies aggregation using the production history size |
+| `StatsServiceApplicationTests` | Passes | Verifies that the Spring context starts and binds both providers' resilience defaults |
 
-Observed total: 3 tests executed, 1 failure, and 1 error. The source code was not changed to hide these results. There are also no controller or OP.GG integration tests.
+Observed total: 12 tests executed, 0 failures, and 0 errors. There is still no end-to-end test against real provider environments.
 
 ### JVM packaging
 
-The standard package command runs the test suite and currently ends with an error:
+The standard package command runs the test suite before producing the JAR:
 
 ```bash
 ./mvnw clean package
@@ -446,6 +501,7 @@ The BFF belongs to both networks and acts as the logical bridge. `stats-service`
 | OP.GG URL | `SERVICES_OPGG_URL` | `stats_environment.SERVICES_OPGG_URL` | Compatible |
 | HenrikDev URL | `SERVICES_HENRIKDEV_URL` | `stats_environment.SERVICES_HENRIKDEV_URL` | Compatible |
 | HenrikDev API key | `HENRIKDEV_API_KEY` | `stats_environment.HENRIKDEV_API_KEY` | Compatible; secret |
+| Image version | CI publishes versioned `stats-service` tags | Terraform uses `stats_version` for the `stats-service` image | Compatible |
 | Health | Actuator exposes health | Compose defines no health check | Capability available but not integrated |
 
 Changing `PORT` to a value other than `8082` without also updating `STATS_SERVICE_URL` in the BFF would break communication.
@@ -461,12 +517,20 @@ Changing `PORT` to a value other than `8082` without also updating `STATS_SERVIC
 - `stats-service` has no IAM identity of its own, does not consume the EC2 IAM Role, and does not depend on the `language-service` S3 bucket.
 - No Spring Security or endpoint-level authentication was found. Current protection depends on network isolation and access through the BFF.
 - The infrastructure currently provides no WAF or rate limiting.
+- Provider-failure logs omit API keys and provider payloads. Client-supplied correlation IDs are accepted only when they match the restricted safe-character format and length.
 
 **Recommendation:** migrate `HENRIKDEV_API_KEY` to AWS Secrets Manager or SSM Parameter Store and prevent the secret from being rendered into `user_data`, Compose, and state without an explicit encryption and access strategy.
 
 ## Logs and diagnostics
 
-Spring Boot writes logs to stdout/stderr, which Docker captures. The OP.GG service also executes `System.out.println(response)`, so the complete provider response is written to the container logs.
+Spring Boot writes Logstash-compatible JSON logs to stdout/stderr by default, which Docker captures. Provider resilience emits these structured events:
+
+- `provider.retry_scheduled`, with the provider, operation, error code, retry number, and selected jittered delay.
+- `provider.circuit_state_changed`, with the provider and previous/new circuit states.
+- `provider.request_failed` at the client boundary, with `provider`, `operation`, `error_code`, `upstream_status`, `duration_ms`, `exception_type`, and `circuit_state`.
+- `provider.error_response` when the failure becomes an API response, with `provider`, `operation`, `error_code`, `upstream_status`, `http_status`, and `exception_type`.
+
+`correlation_id` is supplied through the logging MDC for these events, including provider calls executed on HenrikDev virtual threads. API keys, authorization headers, and provider response bodies are not recorded. Set `LOGGING_STRUCTURED_FORMAT_CONSOLE` to an empty value when human-readable local console output is preferred.
 
 From an SSM session on the EC2 instance:
 
@@ -479,24 +543,17 @@ docker compose logs -f stats-service
 
 Terraform does not configure centralized logs, exported metrics, distributed traces, dashboards, or alerts. The Actuator dependency and standard container logs do not constitute a centralized observability platform.
 
-**Recommendation:** replace the direct OP.GG print statement with structured logging and avoid logging complete payloads without reviewing their contents.
-
 ## Known limitations
 
-1. **Terraform version defect:** `stats_version` is declared and required, but the `stats-service` image accidentally uses `language_version`. Changing only `stats_version` does not currently change the deployed service image.
-2. **EC2 replacement:** the resource uses `user_data_replace_on_change = true`. Changes to rendered images or variables can replace the entire instance during `terraform apply`; always review the plan.
-3. **Failing test suite:** two of the three tests do not pass for the inconsistencies described in the test section.
-4. **Fixed profile:** the endpoint accepts no alternative player, region, or platform.
-5. **OP.GG format coupling:** extraction relies on regular expressions over a textual provider representation.
-6. **No explicit resilience:** there are no configured timeouts, retries, circuit breaker, fallback, or partial responses.
-7. **No custom error contract:** there are no global handlers or stable provider-error mappings.
-8. **Health check not integrated:** Actuator exists, but Compose does not use it and its health does not check the providers.
-9. **Build skips tests:** the `Dockerfile` packages with `-DskipTests`.
-10. **Materialized secret:** the API key may remain in Terraform state, `user_data`, cloud-init, and Compose.
-11. **`.env` not ignored by Git:** the local VS Code profile uses it, but `.gitignore` does not exclude it.
-12. **OP.GG response on stdout:** the complete payload is printed for every successful request before parsing completes.
-13. **No high availability:** one EC2 instance, one AZ, one container instance, and no load balancer, auto scaling, or rolling deployments.
-14. **No persistence or centralized observability:** there are no volumes, database, cache, queue, metrics, traces, dashboards, or alerts.
+1. **EC2 replacement:** the resource uses `user_data_replace_on_change = true`. Changes to rendered images or variables can replace the entire instance during `terraform apply`; always review the plan.
+2. **Fixed profile:** the endpoint accepts no alternative player, region, or platform.
+3. **OP.GG format coupling:** extraction relies on regular expressions over a textual provider representation.
+4. **Uncalibrated resilience defaults:** timeout and circuit values are conservative defaults, not values derived from production latency percentiles, traffic, or an agreed request SLO. There is still no fallback or partial response.
+5. **Health check not integrated:** Actuator exists, but Compose does not use it and its health does not check the providers.
+6. **Build skips tests:** the `Dockerfile` packages with `-DskipTests`.
+7. **Materialized secret:** the API key may remain in Terraform state, `user_data`, cloud-init, and Compose.
+8. **No high availability:** one EC2 instance, one AZ, one container instance, and no load balancer, auto scaling, or rolling deployments.
+9. **No persistence or centralized observability:** there are no volumes, database, cache, queue, metrics, traces, dashboards, or alerts.
 
 ## Troubleshooting
 
@@ -528,7 +585,7 @@ Do not solve this by publishing `8082` on the EC2 host: the design requires priv
 
 This is possible because there are no health indicators for OP.GG or HenrikDev. Check the logs, URLs, API key, and EC2 HTTPS egress.
 
-### `/api/stats` returns a server error
+### `/api/stats` returns a provider error
 
 Verifiable causes include:
 
@@ -540,30 +597,18 @@ Verifiable causes include:
 
 The service does not return partial data: a failure at any stage fails the complete operation.
 
-### `stats_version` does not change the deployment
-
-This is the known Terraform defect: the image reference uses `language_version`. Fix the infrastructure template before relying on `stats_version`.
+Use the `code`, `provider`, `operation`, and optional `upstreamStatus` fields to classify the failure. Search the JSON logs using the response's `correlationId` or `X-Correlation-ID` header; do not publish credentials when sharing diagnostics.
 
 ### Terraform plans to replace the EC2 instance
 
 Review the rendered `user_data` changes. With `user_data_replace_on_change = true`, an image or configuration change can cause full replacement rather than an in-place update.
 
-### The tests fail
-
-Check these issues first:
-
-- The package or explicit configuration class in `StatsServiceApplicationTests`.
-- The difference between `MATCH_HISTORY_SIZE = 20` and the `size=5` stub in `HenrikDevServiceTests`.
-
 ## Pending recommendations
 
 The following actions are not currently implemented:
 
-1. Correct the use of `language_version` in the Terraform `stats-service` image.
-2. Repair the test suite and make successful tests a prerequisite for image builds.
-3. Configure HTTP timeouts and a deliberate retry/circuit-breaker policy.
-4. Add an error contract and structured observability for provider failures.
-5. Connect a Compose health check to Actuator and define meaningful readiness.
-6. Externalize the secret through Secrets Manager or SSM Parameter Store.
-7. Add `.env` to `.gitignore` or adopt a secret-free example file.
-8. Remove the OP.GG payload `System.out.println`.
+1. Make successful tests a prerequisite for image builds instead of using `-DskipTests`.
+2. Calibrate the resilience defaults using production latency, error-rate, and request-SLO data.
+3. Export the structured logs and add metrics, dashboards, traces, and alerts.
+4. Connect a Compose health check to Actuator and define meaningful readiness.
+5. Externalize the secret through Secrets Manager or SSM Parameter Store.

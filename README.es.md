@@ -82,6 +82,7 @@ Nginx y `stats-service` no comparten una red Docker. Por ello, Nginx no puede re
 | Spring Boot 4.1.0 | Arranque, configuración y servidor embebido |
 | Spring Web MVC | Controlador REST y API servlet |
 | Spring `RestClient` | Cliente HTTP síncrono para OP.GG y HenrikDev |
+| Resilience4j 2.4.0 | Políticas de reintentos y circuit breaker para proveedores |
 | Jackson 3 (`tools.jackson`) | Árboles JSON y parsing por streaming |
 | Spring Boot Actuator | Endpoints de salud |
 | Spring Cloud 2025.1.2 | BOM importado por Maven |
@@ -96,6 +97,7 @@ src/main/java/com/juandiego/stats_service/
 ├── clients/       # Solicitudes a OP.GG y HenrikDev
 ├── controllers/   # API HTTP
 ├── exceptions/    # Excepciones de indisponibilidad de proveedores
+├── resilience/    # Timeouts, reintentos y circuit breaker de proveedores
 ├── responses/     # Records internos
 ├── services/      # Transformación y agregación
 └── utils/         # Utilidad de MediaType; no usada por el flujo actual
@@ -210,22 +212,54 @@ El flujo invocado por el controlador usa:
 - MMR: `region=na`, `platform=PC`, `gameName=Jennly1510`, `tagLine=LAN`.
 - Partidas: los mismos valores, `mode=competitive` y `size=20`.
 
-Las tres solicitudes se lanzan en paralelo mediante `CompletableFuture` y un `ExecutorService` de virtual threads. Si una falla, se intenta cancelar las demás y se propaga la causa.
+Las tres solicitudes se lanzan en paralelo mediante `CompletableFuture` y un `ExecutorService` de virtual threads. El MDC de logging se propaga a esas tareas para que los eventos del proveedor conserven el identificador de correlación de la solicitud. Si una falla, se intenta cancelar las demás y se propaga la causa.
 
 El historial se procesa con un parser JSON por streaming. Para cada partida, el cliente busca nombre y tag sin distinguir mayúsculas/minúsculas, descarta los demás jugadores y exige agente, kills, deaths, headshots, bodyshots y legshots no negativos. Después, `HenrikDevService` agrega las partidas y calcula K/D, porcentaje de headshots y agente principal.
 
 ### Timeouts, reintentos y errores
 
-No se encontraron en el repositorio:
+Cada proveedor tiene un cliente HTTP JDK y una política Resilience4j aislados:
 
-- Timeouts de conexión o lectura configurados explícitamente.
-- Reintentos.
-- Circuit breaker.
-- Caché o fallback.
-- Rate limiting.
-- `@ControllerAdvice` o handlers que conviertan excepciones en un contrato de error propio.
+| Comportamiento | Valor OP.GG | Valor HenrikDev |
+| --- | --- | --- |
+| Timeout de conexión | 2 segundos | 2 segundos |
+| Timeout de lectura | 8 segundos | 5 segundos |
+| Intentos | 2 en total: llamada inicial y máximo un reintento | 2 en total: llamada inicial y máximo un reintento |
+| Espera del reintento | Backoff exponencial desde 200 ms, multiplicador 2 y jitter de 50% | Igual |
+| Ventana del circuito | Últimas 10 operaciones lógicas, evaluada después de al menos 5 | Igual |
+| Umbral de apertura | 50% de fallos | 50% de fallos |
+| Estado abierto | 30 segundos y después 2 llamadas de prueba en half-open | Igual |
 
-Los errores de acceso a red representados por `ResourceAccessException` se envuelven en `OPGGServiceUnavailableException` o `HenrikDevServiceUnavailableException`. Otros errores HTTP y de parsing se propagan como excepciones de `RestClient` o `IllegalStateException`. Sin un handler propio, Spring procesa estos fallos como errores del servidor.
+Solo se reintentan indisponibilidad de red, timeouts, HTTP `408` y respuestas `5xx` del proveedor. Los payloads inválidos, `429` y otros `4xx` no se reintentan. OP.GG usa `POST`, pero su operación JSON-RPC configurada es una consulta de solo lectura y se considera deliberadamente reintentable para los fallos transitorios indicados. El circuit breaker envuelve la secuencia completa de reintentos, por lo que una operación entrante aporta un resultado al circuito, no uno por intento. No hay fallback, respuesta parcial, caché ni rate limiter.
+
+Ambos clientes convierten ahora los fallos a un contrato compartido `ProviderServiceException`. `ProviderExceptionHandler` mapea el tipo de fallo a un estado y código estables para la API:
+
+| Tipo de fallo | Estado de la API | Código de error | Significado |
+| --- | --- | --- | --- |
+| `UNAVAILABLE` | `503 Service Unavailable` | `PROVIDER_UNAVAILABLE` | Falló el acceso de red por una causa distinta de un timeout reconocido |
+| `TIMEOUT` | `504 Gateway Timeout` | `PROVIDER_TIMEOUT` | La solicitud al proveedor agotó el tiempo de espera |
+| `CIRCUIT_OPEN` | `503 Service Unavailable` | `PROVIDER_CIRCUIT_OPEN` | Las llamadas se rechazan localmente mientras el circuito del proveedor está abierto |
+| `UPSTREAM_ERROR` | `502 Bad Gateway` | `PROVIDER_UPSTREAM_ERROR` | El proveedor devolvió un error HTTP; `upstreamStatus` contiene su estado |
+| `INVALID_RESPONSE` | `502 Bad Gateway` | `PROVIDER_INVALID_RESPONSE` | El proveedor devolvió una respuesta ausente, malformada o semánticamente inválida |
+
+La respuesta es JSON y contiene `timestamp`, `status`, `error`, `code`, `message`, `provider`, `operation`, `upstreamStatus`, `path` y `correlationId`. Por ejemplo:
+
+```json
+{
+  "timestamp": "2026-08-25T23:30:00Z",
+  "status": 502,
+  "error": "Bad Gateway",
+  "code": "PROVIDER_UPSTREAM_ERROR",
+  "message": "HenrikDev returned an error response",
+  "provider": "henrikdev",
+  "operation": "getMmr",
+  "upstreamStatus": 429,
+  "path": "/api/stats",
+  "correlationId": "4af89d5e-9a6e-4d38-a9f2-7e272df65b62"
+}
+```
+
+Cada solicitud acepta un header opcional `X-Correlation-ID`. Los valores seguros de máximo 128 caracteres se reutilizan; en otro caso, el servicio genera un UUID. El valor elegido se devuelve en el mismo header de respuesta, se incluye en las respuestas de error y se agrega al MDC de logging.
 
 ## Variables de entorno
 
@@ -235,8 +269,25 @@ Los errores de acceso a red representados por `ResourceAccessException` se envue
 | `SERVICES_HENRIKDEV_URL` | Sí | No | URL base de HenrikDev |
 | `HENRIKDEV_API_KEY` | Sí | **Sí** | Valor enviado sin modificación en el header `Authorization` de HenrikDev |
 | `PORT` | No | No | Sobrescribe el puerto interno; por defecto es `8082` |
+| `LOGGING_STRUCTURED_FORMAT_CONSOLE` | No | No | Formato del log de consola; por defecto `logstash`; usa un valor vacío para el formato de texto estándar en local |
 
 Las tres variables suministradas por `stats_environment` en Terraform coinciden exactamente con las requeridas por Spring. Terraform no suministra `PORT`, lo cual es compatible porque la aplicación usa `8082` por defecto.
+
+Los valores de resiliencia pueden sobrescribirse mediante propiedades Spring bajo `services.<provider>.resilience`. Spring Boot también acepta sus equivalentes estándar como variables de entorno.
+
+| Sufijo de propiedad | OP.GG | HenrikDev |
+| --- | --- | --- |
+| `connect-timeout` | `2s` | `2s` |
+| `read-timeout` | `8s` | `5s` |
+| `retry.max-attempts` | `2` | `2` |
+| `retry.initial-delay` | `200ms` | `200ms` |
+| `retry.multiplier` | `2.0` | `2.0` |
+| `retry.jitter` | `0.5` | `0.5` |
+| `circuit-breaker.sliding-window-size` | `10` | `10` |
+| `circuit-breaker.minimum-number-of-calls` | `5` | `5` |
+| `circuit-breaker.failure-rate-threshold` | `50.0` | `50.0` |
+| `circuit-breaker.open-state-duration` | `30s` | `30s` |
+| `circuit-breaker.half-open-permitted-calls` | `2` | `2` |
 
 Configuración de ejemplo, sin valores reales:
 
@@ -245,9 +296,10 @@ SERVICES_OPGG_URL=https://replace-me.example
 SERVICES_HENRIKDEV_URL=https://replace-me.example
 HENRIKDEV_API_KEY=<secret>
 PORT=8082
+LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash
 ```
 
-El perfil de VS Code incluido puede leer un archivo `.env`, pero actualmente `.gitignore` no excluye `.env`. No se debe guardar ni confirmar una credencial real en el repositorio.
+El perfil de VS Code incluido puede leer un archivo `.env`, y `.gitignore` lo excluye. Aun así, no se debe guardar ni confirmar una credencial real en el repositorio.
 
 ## Ejecución local
 
@@ -316,15 +368,18 @@ Estado verificado de la suite actual:
 
 | Prueba | Estado | Detalle |
 | --- | --- | --- |
-| `HenrikDevClientTests` | Pasa | Verifica URL de matches, header `Authorization` y parsing del jugador solicitado |
-| `HenrikDevServiceTests` | Falla | La prueba simula `size=5`, pero el servicio solicita `size=20`; el mock no devuelve los datos esperados y el primer assertion observable recibe `kd=0.0` en lugar de `1.17` |
-| `StatsServiceApplicationTests` | Error | Su paquete `com.juandiego.language_service.stats_service` no permite descubrir `StatsServiceApplication`, ubicado en `com.juandiego.stats_service` |
+| `HenrikDevClientTests` | Pasa | Verifica el parsing de partidas y la clasificación de errores HTTP y payloads malformados de HenrikDev |
+| `OPGGClientTests` | Pasa | Verifica errores HTTP reintentables y rechazo sin otra llamada al proveedor cuando el circuito está abierto |
+| `ProviderResiliencePolicyTests` | Pasa | Verifica reintentos selectivos, ausencia de reintento para `429` y el umbral configurado del circuito |
+| `ProviderExceptionHandlerTests` | Pasa | Verifica el contrato de error JSON, el header de correlación y el reemplazo de IDs inseguros |
+| `HenrikDevServiceTests` | Pasa | Verifica la agregación usando el tamaño de historial de producción |
+| `StatsServiceApplicationTests` | Pasa | Verifica que el contexto Spring arranque y enlace los valores de resiliencia de ambos proveedores |
 
-Resultado total observado: 3 pruebas ejecutadas, 1 fallo y 1 error. No se modificó el código para ocultar estos resultados. Tampoco hay pruebas de controlador ni de la integración OP.GG.
+Resultado total observado: 12 pruebas ejecutadas, 0 fallos y 0 errores. Todavía no hay una prueba end-to-end contra entornos reales de los proveedores.
 
 ### Empaquetado JVM
 
-El empaquetado normal ejecuta la suite y, por su estado actual, termina con error:
+El empaquetado normal ejecuta la suite antes de producir el JAR:
 
 ```bash
 ./mvnw clean package
@@ -446,6 +501,7 @@ El BFF pertenece a ambas redes y es el puente lógico. `stats-service` solo pert
 | URL OP.GG | `SERVICES_OPGG_URL` | `stats_environment.SERVICES_OPGG_URL` | Compatible |
 | URL HenrikDev | `SERVICES_HENRIKDEV_URL` | `stats_environment.SERVICES_HENRIKDEV_URL` | Compatible |
 | API key HenrikDev | `HENRIKDEV_API_KEY` | `stats_environment.HENRIKDEV_API_KEY` | Compatible; secreto |
+| Versión de imagen | CI publica tags versionados de `stats-service` | Terraform usa `stats_version` para la imagen de `stats-service` | Compatible |
 | Health | Actuator expone salud | Compose no define health check | Capacidad disponible, no integrada |
 
 Cambiar `PORT` a un valor distinto de `8082` sin actualizar también `STATS_SERVICE_URL` en el BFF rompería la comunicación.
@@ -461,12 +517,20 @@ Cambiar `PORT` a un valor distinto de `8082` sin actualizar también `STATS_SERV
 - `stats-service` no posee identidad IAM propia, no consume el IAM Role de la EC2 y no depende del bucket S3 de `language-service`.
 - No se encontró Spring Security ni autenticación propia del endpoint de negocio. Su protección actual depende del aislamiento de red y del acceso a través del BFF.
 - No existen actualmente WAF ni rate limiting proporcionados por la infraestructura.
+- Los logs de fallos de proveedores omiten API keys y payloads. Los IDs de correlación suministrados por clientes solo se aceptan cuando cumplen el formato restringido de caracteres seguros y longitud.
 
 **Recomendación:** migrar `HENRIKDEV_API_KEY` a AWS Secrets Manager o SSM Parameter Store y evitar que el secreto quede renderizado en `user_data`, Compose y estado sin una estrategia explícita de cifrado y acceso.
 
 ## Logs y diagnóstico
 
-Spring Boot escribe logs en stdout/stderr; Docker recoge esa salida. El servicio OP.GG además ejecuta `System.out.println(response)`, por lo que imprime la respuesta completa del proveedor en los logs del contenedor.
+Spring Boot escribe por defecto logs JSON compatibles con Logstash en stdout/stderr; Docker recoge esa salida. La resiliencia de proveedores emite estos eventos estructurados:
+
+- `provider.retry_scheduled`, con proveedor, operación, código de error, número de reintento y espera seleccionada con jitter.
+- `provider.circuit_state_changed`, con proveedor y estados anterior/nuevo del circuito.
+- `provider.request_failed` en el límite del cliente, con `provider`, `operation`, `error_code`, `upstream_status`, `duration_ms`, `exception_type` y `circuit_state`.
+- `provider.error_response` cuando el fallo se convierte en respuesta de la API, con `provider`, `operation`, `error_code`, `upstream_status`, `http_status` y `exception_type`.
+
+`correlation_id` se proporciona mediante el MDC de logging para estos eventos, incluidas las llamadas al proveedor ejecutadas en los virtual threads de HenrikDev. No se registran API keys, headers de autorización ni cuerpos de respuesta de los proveedores. Configure `LOGGING_STRUCTURED_FORMAT_CONSOLE` con un valor vacío si prefiere salida de consola legible durante el desarrollo local.
 
 Desde una sesión de SSM en la EC2:
 
@@ -479,24 +543,17 @@ docker compose logs -f stats-service
 
 No hay centralización de logs, métricas exportadas, trazas distribuidas, dashboards ni alertas configuradas por Terraform. La dependencia Actuator y los logs del contenedor no equivalen a una plataforma centralizada de observabilidad.
 
-**Recomendación:** reemplazar la impresión directa de OP.GG por logging estructurado y evitar registrar payloads completos sin revisar su contenido.
-
 ## Limitaciones conocidas
 
-1. **Defecto de versión en Terraform:** `stats_version` está declarada y es obligatoria, pero la imagen de `stats-service` usa accidentalmente `language_version`. Cambiar solo `stats_version` no cambia hoy la imagen desplegada del servicio.
-2. **Reemplazo de la EC2:** el recurso usa `user_data_replace_on_change = true`. Cambios en imágenes o variables renderizadas pueden reemplazar la instancia completa durante `terraform apply`; siempre se debe revisar el plan.
-3. **Suite roja:** dos de las tres pruebas no pasan por las inconsistencias descritas en la sección de pruebas.
-4. **Perfil fijo:** el endpoint no acepta otro jugador, región o plataforma.
-5. **Acoplamiento a OP.GG:** la extracción depende de expresiones regulares sobre una representación textual del proveedor.
-6. **Sin resiliencia explícita:** no hay timeouts configurados, reintentos, circuit breaker, fallback ni respuestas parciales.
-7. **Sin contrato de error propio:** no hay handlers globales ni mapeo estable de errores de proveedores.
-8. **Health check no integrado:** Actuator existe, pero Compose no lo usa y su salud no comprueba los proveedores.
-9. **Build sin pruebas:** el `Dockerfile` empaqueta con `-DskipTests`.
-10. **Secreto materializado:** la API key puede quedar en Terraform state, `user_data`, cloud-init y Compose.
-11. **`.env` no ignorado por Git:** el perfil local de VS Code lo utiliza, pero `.gitignore` no lo excluye.
-12. **Respuesta OP.GG en stdout:** el payload completo se imprime durante cada consulta correcta hasta llegar al parsing.
-13. **Sin alta disponibilidad:** una sola EC2, una AZ, una instancia del contenedor, sin balanceador, auto scaling ni rolling deployments.
-14. **Sin persistencia ni observabilidad centralizada:** no hay volúmenes, base de datos, caché, cola, métricas, trazas, dashboards o alertas.
+1. **Reemplazo de la EC2:** el recurso usa `user_data_replace_on_change = true`. Cambios en imágenes o variables renderizadas pueden reemplazar la instancia completa durante `terraform apply`; siempre se debe revisar el plan.
+2. **Perfil fijo:** el endpoint no acepta otro jugador, región o plataforma.
+3. **Acoplamiento a OP.GG:** la extracción depende de expresiones regulares sobre una representación textual del proveedor.
+4. **Valores de resiliencia sin calibrar:** los timeouts y valores del circuito son defaults conservadores, no valores derivados de percentiles de latencia, tráfico real o un SLO acordado. Todavía no hay fallback ni respuestas parciales.
+5. **Health check no integrado:** Actuator existe, pero Compose no lo usa y su salud no comprueba los proveedores.
+6. **Build sin pruebas:** el `Dockerfile` empaqueta con `-DskipTests`.
+7. **Secreto materializado:** la API key puede quedar en Terraform state, `user_data`, cloud-init y Compose.
+8. **Sin alta disponibilidad:** una sola EC2, una AZ, una instancia del contenedor, sin balanceador, auto scaling ni rolling deployments.
+9. **Sin persistencia ni observabilidad centralizada:** no hay volúmenes, base de datos, caché, cola, métricas, trazas, dashboards o alertas.
 
 ## Troubleshooting
 
@@ -528,7 +585,7 @@ No intente resolverlo publicando `8082` en la EC2: el diseño requiere acceso pr
 
 Es posible porque no existen health indicators para OP.GG o HenrikDev. Revise los logs, las URLs, la API key y el egreso HTTPS de la EC2.
 
-### `/api/stats` devuelve un error del servidor
+### `/api/stats` devuelve un error de proveedor
 
 Las causas verificables incluyen:
 
@@ -540,30 +597,18 @@ Las causas verificables incluyen:
 
 El servicio no devuelve datos parciales: un fallo en cualquiera de estas etapas hace fallar la operación completa.
 
-### `stats_version` no cambia el despliegue
-
-Es el defecto conocido de Terraform: la referencia de imagen usa `language_version`. Debe corregirse el template de infraestructura antes de confiar en `stats_version`.
+Use los campos `code`, `provider`, `operation` y el `upstreamStatus` opcional para clasificar el fallo. Busque en los logs JSON con el `correlationId` de la respuesta o el header `X-Correlation-ID`; no publique credenciales al compartir diagnósticos.
 
 ### Terraform planea reemplazar la EC2
 
 Revise los cambios renderizados en `user_data`. Con `user_data_replace_on_change = true`, una modificación de imagen o configuración puede implicar reemplazo completo, no una actualización in-place.
 
-### Las pruebas fallan
-
-Revise primero:
-
-- El paquete o la clase explícita de configuración en `StatsServiceApplicationTests`.
-- La diferencia entre `MATCH_HISTORY_SIZE = 20` y el stub de `size=5` en `HenrikDevServiceTests`.
-
 ## Recomendaciones pendientes
 
 Estas acciones no están implementadas actualmente:
 
-1. Corregir el uso de `language_version` en la imagen Terraform de `stats-service`.
-2. Reparar la suite y hacer que el build de imagen dependa de pruebas exitosas.
-3. Configurar timeouts HTTP y una política deliberada de reintentos/circuit breaker.
-4. Añadir un contrato de error y observabilidad estructurada para fallos de proveedores.
-5. Conectar un health check de Compose a Actuator y definir qué significa readiness real.
-6. Externalizar el secreto mediante Secrets Manager o SSM Parameter Store.
-7. Añadir `.env` a `.gitignore` o adoptar un archivo de ejemplo sin secretos.
-8. Retirar el `System.out.println` del payload OP.GG.
+1. Hacer que las pruebas exitosas sean un requisito del build de imagen en lugar de usar `-DskipTests`.
+2. Calibrar los valores de resiliencia con latencia, tasa de errores y SLO de solicitudes en producción.
+3. Exportar los logs estructurados y añadir métricas, dashboards, trazas y alertas.
+4. Conectar un health check de Compose a Actuator y definir qué significa readiness real.
+5. Externalizar el secreto mediante Secrets Manager o SSM Parameter Store.

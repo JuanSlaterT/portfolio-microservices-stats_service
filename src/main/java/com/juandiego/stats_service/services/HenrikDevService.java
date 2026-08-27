@@ -7,11 +7,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Supplier;
 
 import jakarta.annotation.PreDestroy;
+import org.slf4j.MDC;
 import org.springframework.stereotype.Service;
 
 import com.juandiego.stats_service.clients.HenrikDevClient;
+import com.juandiego.stats_service.exceptions.HenrikDevServiceUnavailableException;
+import com.juandiego.stats_service.exceptions.ProviderFailureType;
 import com.juandiego.stats_service.responses.HenrikDevMatchStats;
 
 import tools.jackson.databind.JsonNode;
@@ -23,6 +27,7 @@ public class HenrikDevService {
 
     private static final String COMPETITIVE_MODE = "competitive";
     private static final int MATCH_HISTORY_SIZE = 20;
+    private static final String OPERATION_PLAYER_STATS = "getPlayerStats";
 
     private final JsonMapper jsonMapper;
     private final HenrikDevClient henrikDevClient;
@@ -35,21 +40,18 @@ public class HenrikDevService {
     }
 
     public JsonNode getPlayerStats(String region, String platform, String gameName, String tagLine) {
-        CompletableFuture<JsonNode> accountFuture = CompletableFuture.supplyAsync(
-                () -> henrikDevClient.getAccountProfile(gameName, tagLine),
-                requestExecutor);
-        CompletableFuture<JsonNode> mmrFuture = CompletableFuture.supplyAsync(
-                () -> henrikDevClient.getMmr(region, platform, gameName, tagLine),
-                requestExecutor);
-        CompletableFuture<List<HenrikDevMatchStats>> matchesFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<JsonNode> accountFuture = supplyAsync(
+                () -> henrikDevClient.getAccountProfile(gameName, tagLine));
+        CompletableFuture<JsonNode> mmrFuture = supplyAsync(
+                () -> henrikDevClient.getMmr(region, platform, gameName, tagLine));
+        CompletableFuture<List<HenrikDevMatchStats>> matchesFuture = supplyAsync(
                 () -> henrikDevClient.getMatches(
                         region,
                         platform,
                         gameName,
                         tagLine,
                         COMPETITIVE_MODE,
-                        MATCH_HISTORY_SIZE),
-                requestExecutor);
+                        MATCH_HISTORY_SIZE));
 
         awaitRequests(accountFuture, mmrFuture, matchesFuture);
 
@@ -91,6 +93,31 @@ public class HenrikDevService {
     @PreDestroy
     void closeRequestExecutor() {
         requestExecutor.close();
+    }
+
+    private <T> CompletableFuture<T> supplyAsync(Supplier<T> supplier) {
+        Map<String, String> requestContext = MDC.getCopyOfContextMap();
+        return CompletableFuture.supplyAsync(
+                () -> executeWithMdc(requestContext, supplier),
+                requestExecutor);
+    }
+
+    private <T> T executeWithMdc(Map<String, String> requestContext, Supplier<T> supplier) {
+        Map<String, String> previousContext = MDC.getCopyOfContextMap();
+        try {
+            if (requestContext == null) {
+                MDC.clear();
+            } else {
+                MDC.setContextMap(requestContext);
+            }
+            return supplier.get();
+        } finally {
+            if (previousContext == null) {
+                MDC.clear();
+            } else {
+                MDC.setContextMap(previousContext);
+            }
+        }
     }
 
     private void awaitRequests(CompletableFuture<?>... requests) {
@@ -161,8 +188,13 @@ public class HenrikDevService {
         return value.asInt();
     }
 
-    private IllegalStateException unexpectedResponse(String detail) {
-        return new IllegalStateException("HenrikDev returned an unexpected response: " + detail);
+    private HenrikDevServiceUnavailableException unexpectedResponse(String detail) {
+        return new HenrikDevServiceUnavailableException(
+                OPERATION_PLAYER_STATS,
+                ProviderFailureType.INVALID_RESPONSE,
+                null,
+                "HenrikDev returned an invalid response",
+                new IllegalStateException(detail));
     }
 
     private double round(double value, int decimals) {
