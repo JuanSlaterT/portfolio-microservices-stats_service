@@ -28,7 +28,7 @@ public class StatsController {
     @GetMapping({"", "/"})
     public JsonNode getStats() {
         ObjectNode stats = jsonMapper.createObjectNode();
-        stats.putIfAbsent("lol", this.opggService.getSummonerStats("LAN", "Jennly1510", "LAN"););
+        stats.putIfAbsent("lol", this.opggService.getSummonerStats("LAN", "Jennly1510", "LAN"));
         stats.putIfAbsent("valorant", this.henrikDevService.getPlayerStats("na", "PC", "Jennly1510", "LAN"));
         return stats;
 
