@@ -96,7 +96,9 @@ Estructura principal:
 src/main/java/com/juandiego/stats_service/
 ├── clients/       # Solicitudes a OP.GG y HenrikDev
 ├── controllers/   # API HTTP
-├── exceptions/    # Excepciones de indisponibilidad de proveedores
+├── exceptions/    # Excepciones de proveedor y mapeo global de errores HTTP
+├── filters/       # Correlation ID y logging terminal de solicitudes
+├── observability/ # Contexto y emisor de logs HTTP estructurados
 ├── resilience/    # Timeouts, reintentos y circuit breaker de proveedores
 ├── responses/     # Records internos
 ├── services/      # Transformación y agregación
@@ -232,7 +234,7 @@ Cada proveedor tiene un cliente HTTP JDK y una política Resilience4j aislados:
 
 Solo se reintentan indisponibilidad de red, timeouts, HTTP `408` y respuestas `5xx` del proveedor. Los payloads inválidos, `429` y otros `4xx` no se reintentan. OP.GG usa `POST`, pero su operación JSON-RPC configurada es una consulta de solo lectura y se considera deliberadamente reintentable para los fallos transitorios indicados. El circuit breaker envuelve la secuencia completa de reintentos, por lo que una operación entrante aporta un resultado al circuito, no uno por intento. No hay fallback, respuesta parcial, caché ni rate limiter.
 
-Ambos clientes convierten ahora los fallos a un contrato compartido `ProviderServiceException`. `ProviderExceptionHandler` mapea el tipo de fallo a un estado y código estables para la API:
+Ambos clientes convierten los fallos a un contrato compartido `ProviderServiceException`. `GlobalExceptionHandler` mapea el tipo de fallo a un estado y código estables para la API:
 
 | Tipo de fallo | Estado de la API | Código de error | Significado |
 | --- | --- | --- | --- |
@@ -241,6 +243,8 @@ Ambos clientes convierten ahora los fallos a un contrato compartido `ProviderSer
 | `CIRCUIT_OPEN` | `503 Service Unavailable` | `PROVIDER_CIRCUIT_OPEN` | Las llamadas se rechazan localmente mientras el circuito del proveedor está abierto |
 | `UPSTREAM_ERROR` | `502 Bad Gateway` | `PROVIDER_UPSTREAM_ERROR` | El proveedor devolvió un error HTTP; `upstreamStatus` contiene su estado |
 | `INVALID_RESPONSE` | `502 Bad Gateway` | `PROVIDER_INVALID_RESPONSE` | El proveedor devolvió una respuesta ausente, malformada o semánticamente inválida |
+
+El mismo handler también mapea una ruta inexistente a `404 RESOURCE_NOT_FOUND`, otros errores de cliente de Spring MVC a `4xx INVALID_REQUEST` y fallos inesperados a `500 INTERNAL_ERROR`. Los detalles internos de la excepción no se devuelven al cliente.
 
 La respuesta es JSON y contiene `timestamp`, `status`, `error`, `code`, `message`, `provider`, `operation`, `upstreamStatus`, `path` y `correlationId`. Por ejemplo:
 
@@ -270,6 +274,7 @@ Cada solicitud acepta un header opcional `X-Correlation-ID`. Los valores seguros
 | `HENRIKDEV_API_KEY` | Sí | **Sí** | Valor enviado sin modificación en el header `Authorization` de HenrikDev |
 | `PORT` | No | No | Sobrescribe el puerto interno; por defecto es `8082` |
 | `LOGGING_STRUCTURED_FORMAT_CONSOLE` | No | No | Formato del log de consola; por defecto `logstash`; usa un valor vacío para el formato de texto estándar en local |
+| `LOGGING_STACKTRACE_MAX_LENGTH` | No | No | Longitud máxima del stack trace estructurado; por defecto `4096` caracteres |
 
 Las tres variables suministradas por `stats_environment` en Terraform coinciden exactamente con las requeridas por Spring. Terraform no suministra `PORT`, lo cual es compatible porque la aplicación usa `8082` por defecto.
 
@@ -297,6 +302,7 @@ SERVICES_HENRIKDEV_URL=https://replace-me.example
 HENRIKDEV_API_KEY=<secret>
 PORT=8082
 LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash
+LOGGING_STACKTRACE_MAX_LENGTH=4096
 ```
 
 El perfil de VS Code incluido puede leer un archivo `.env`, y `.gitignore` lo excluye. Aun así, no se debe guardar ni confirmar una credencial real en el repositorio.
@@ -371,11 +377,12 @@ Estado verificado de la suite actual:
 | `HenrikDevClientTests` | Pasa | Verifica el parsing de partidas y la clasificación de errores HTTP y payloads malformados de HenrikDev |
 | `OPGGClientTests` | Pasa | Verifica errores HTTP reintentables y rechazo sin otra llamada al proveedor cuando el circuito está abierto |
 | `ProviderResiliencePolicyTests` | Pasa | Verifica reintentos selectivos, ausencia de reintento para `429` y el umbral configurado del circuito |
-| `ProviderExceptionHandlerTests` | Pasa | Verifica el contrato de error JSON, el header de correlación y el reemplazo de IDs inseguros |
+| `GlobalExceptionHandlerTests` | Pasa | Verifica contratos de proveedor, errores de cliente del framework, errores inesperados y correlación |
+| `HttpRequestLoggingTests` | Pasa | Verifica un único evento estructurado terminal para éxito, ruta inexistente, fallo de proveedor y fallo inesperado |
 | `HenrikDevServiceTests` | Pasa | Verifica la agregación usando el tamaño de historial de producción |
 | `StatsServiceApplicationTests` | Pasa | Verifica que el contexto Spring arranque y enlace los valores de resiliencia de ambos proveedores |
 
-Resultado total observado: 12 pruebas ejecutadas, 0 fallos y 0 errores. Todavía no hay una prueba end-to-end contra entornos reales de los proveedores.
+Resultado total observado: 19 pruebas ejecutadas, 0 fallos y 0 errores. Todavía no hay una prueba end-to-end contra entornos reales de los proveedores.
 
 ### Empaquetado JVM
 
@@ -523,14 +530,16 @@ Cambiar `PORT` a un valor distinto de `8082` sin actualizar también `STATS_SERV
 
 ## Logs y diagnóstico
 
-Spring Boot escribe por defecto logs JSON compatibles con Logstash en stdout/stderr; Docker recoge esa salida. La resiliencia de proveedores emite estos eventos estructurados:
+Spring Boot escribe por defecto logs JSON compatibles con Logstash en stdout/stderr; Docker recoge esa salida. Cada solicitud HTTP entrante emite exactamente un evento terminal `http.request_completed`, incluidas respuestas exitosas, redirecciones, errores de cliente, rutas inexistentes, fallos de proveedor y errores inesperados. Sus campos comunes son `http_method`, `path`, `route` cuando hubo coincidencia, `http_status`, `outcome` y `duration_ms`.
+
+En respuestas de error, el mismo evento agrega `error_code` y el contexto de la excepción cuando está disponible. Los fallos de proveedor también agregan `provider`, `operation` y `upstream_status`. Las respuestas menores que `500` se registran en `INFO`; las `5xx`, en `ERROR` con el stack trace. Nunca se incluyen cuerpos, valores del query string, headers, credenciales ni payloads de proveedores.
+
+La resiliencia de proveedores emite únicamente eventos operativos no terminales:
 
 - `provider.retry_scheduled`, con proveedor, operación, código de error, número de reintento y espera seleccionada con jitter.
 - `provider.circuit_state_changed`, con proveedor y estados anterior/nuevo del circuito.
-- `provider.request_failed` en el límite del cliente, con `provider`, `operation`, `error_code`, `upstream_status`, `duration_ms`, `exception_type` y `circuit_state`.
-- `provider.error_response` cuando el fallo se convierte en respuesta de la API, con `provider`, `operation`, `error_code`, `upstream_status`, `http_status` y `exception_type`.
 
-`correlation_id` se proporciona mediante el MDC de logging para estos eventos, incluidas las llamadas al proveedor ejecutadas en los virtual threads de HenrikDev. No se registran API keys, headers de autorización ni cuerpos de respuesta de los proveedores. Configure `LOGGING_STRUCTURED_FORMAT_CONSOLE` con un valor vacío si prefiere salida de consola legible durante el desarrollo local.
+Los antiguos eventos terminales `provider.request_failed` y `provider.error_response` se eliminaron para que un fallo no produzca registros finales duplicados. `correlation_id` se proporciona mediante el MDC para el evento terminal y los eventos de resiliencia, incluidas las llamadas al proveedor ejecutadas en los virtual threads de HenrikDev. Los stack traces estructurados se limitan a 4096 caracteres por defecto y pueden ajustarse con `LOGGING_STACKTRACE_MAX_LENGTH`. Configure `LOGGING_STRUCTURED_FORMAT_CONSOLE` con un valor vacío si prefiere salida de consola legible durante el desarrollo local.
 
 Desde una sesión de SSM en la EC2:
 

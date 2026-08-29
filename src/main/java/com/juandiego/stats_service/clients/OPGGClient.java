@@ -4,12 +4,9 @@ import java.net.SocketTimeoutException;
 import java.net.http.HttpTimeoutException;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -29,8 +26,6 @@ import tools.jackson.databind.JsonNode;
 
 @Component
 public class OPGGClient {
-
-    private static final Logger LOGGER = LoggerFactory.getLogger(OPGGClient.class);
 
     private static final String JSON_RPC_VERSION = "2.0";
     private static final int REQUEST_ID = 2;
@@ -81,20 +76,14 @@ public class OPGGClient {
     }
 
     private JsonNode execute(String operation, Supplier<JsonNode> request) {
-        long startedAt = System.nanoTime();
         try {
             return resiliencePolicy.execute(() -> executeAttempt(operation, request));
         } catch (CallNotPermittedException exception) {
-            OPGGServiceUnavailableException providerException = providerException(
+            throw providerException(
                     operation,
                     ProviderFailureType.CIRCUIT_OPEN,
                     null,
                     exception);
-            logFailure(providerException, startedAt);
-            throw providerException;
-        } catch (ProviderServiceException exception) {
-            logFailure(exception, startedAt);
-            throw exception;
         }
     }
 
@@ -163,25 +152,4 @@ public class OPGGClient {
         return false;
     }
 
-    private void logFailure(ProviderServiceException exception, long startedAt) {
-        long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
-        LOGGER.atError()
-                .addKeyValue("event", "provider.request_failed")
-                .addKeyValue("provider", exception.getProvider())
-                .addKeyValue("operation", exception.getOperation())
-                .addKeyValue("error_code", exception.getFailureType().getCode())
-                .addKeyValue("upstream_status", exception.getUpstreamStatus())
-                .addKeyValue("duration_ms", durationMs)
-                .addKeyValue("exception_type", rootCauseType(exception))
-                .addKeyValue("circuit_state", resiliencePolicy.getCircuitState())
-                .log("External provider request failed");
-    }
-
-    private String rootCauseType(Throwable exception) {
-        Throwable current = exception;
-        while (current.getCause() != null && current.getCause() != current) {
-            current = current.getCause();
-        }
-        return current.getClass().getName();
-    }
 }

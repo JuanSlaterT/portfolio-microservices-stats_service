@@ -96,7 +96,9 @@ Main structure:
 src/main/java/com/juandiego/stats_service/
 ├── clients/       # Requests to OP.GG and HenrikDev
 ├── controllers/   # HTTP API
-├── exceptions/    # Provider-unavailability exceptions
+├── exceptions/    # Provider exceptions and global HTTP error mapping
+├── filters/       # Correlation ID and terminal request logging
+├── observability/ # Structured HTTP log context and emitter
 ├── resilience/    # Provider timeout, retry, and circuit-breaker policy
 ├── responses/     # Internal records
 ├── services/      # Transformation and aggregation
@@ -232,7 +234,7 @@ Each provider has an isolated JDK HTTP client and Resilience4j policy:
 
 Retries apply only to network unavailability, timeouts, HTTP `408`, and provider `5xx` responses. Invalid payloads, `429`, and other `4xx` responses are not retried. OP.GG uses `POST`, but its configured JSON-RPC operation is a read-only lookup and is intentionally treated as retryable for the listed transient failures. The circuit breaker wraps the complete retry sequence, so one incoming operation contributes one circuit result instead of one result per attempt. There is no fallback, partial response, cache, or rate limiter.
 
-Both provider clients now convert failures into a shared `ProviderServiceException` contract. `ProviderExceptionHandler` maps the failure type to a stable API status and code:
+Both provider clients convert failures into a shared `ProviderServiceException` contract. `GlobalExceptionHandler` maps the failure type to a stable API status and code:
 
 | Failure type | API status | Error code | Meaning |
 | --- | --- | --- | --- |
@@ -241,6 +243,8 @@ Both provider clients now convert failures into a shared `ProviderServiceExcepti
 | `CIRCUIT_OPEN` | `503 Service Unavailable` | `PROVIDER_CIRCUIT_OPEN` | Calls are rejected locally while the provider circuit is open |
 | `UPSTREAM_ERROR` | `502 Bad Gateway` | `PROVIDER_UPSTREAM_ERROR` | The provider returned an HTTP error; `upstreamStatus` contains its status |
 | `INVALID_RESPONSE` | `502 Bad Gateway` | `PROVIDER_INVALID_RESPONSE` | The provider returned a missing, malformed, or semantically invalid response |
+
+The same handler also maps an unknown application route to `404 RESOURCE_NOT_FOUND`, other Spring MVC client errors to `4xx INVALID_REQUEST`, and unexpected failures to `500 INTERNAL_ERROR`. Internal exception details are not returned to the caller.
 
 The response is JSON and contains `timestamp`, `status`, `error`, `code`, `message`, `provider`, `operation`, `upstreamStatus`, `path`, and `correlationId`. For example:
 
@@ -270,6 +274,7 @@ Every request accepts an optional `X-Correlation-ID` header. Safe values of at m
 | `HENRIKDEV_API_KEY` | Yes | **Yes** | Value sent unchanged in HenrikDev's `Authorization` header |
 | `PORT` | No | No | Overrides the internal port; defaults to `8082` |
 | `LOGGING_STRUCTURED_FORMAT_CONSOLE` | No | No | Console log format; defaults to `logstash`; set an empty value to use the standard text format locally |
+| `LOGGING_STACKTRACE_MAX_LENGTH` | No | No | Maximum structured stack-trace length; defaults to `4096` characters |
 
 The three variables supplied by Terraform's `stats_environment` match the properties required by Spring exactly. Terraform does not supply `PORT`, which is compatible because the application defaults to `8082`.
 
@@ -297,6 +302,7 @@ SERVICES_HENRIKDEV_URL=https://replace-me.example
 HENRIKDEV_API_KEY=<secret>
 PORT=8082
 LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash
+LOGGING_STACKTRACE_MAX_LENGTH=4096
 ```
 
 The included VS Code launch profile can read a `.env` file, and `.gitignore` excludes it. Still, never store or commit a real credential in the repository.
@@ -371,11 +377,12 @@ Verified status of the current test suite:
 | `HenrikDevClientTests` | Passes | Verifies match parsing plus HenrikDev HTTP-error and malformed-payload classification |
 | `OPGGClientTests` | Passes | Verifies retryable HTTP errors and rejection without another provider call when the circuit is open |
 | `ProviderResiliencePolicyTests` | Passes | Verifies selective retry, no retry for `429`, and the configured circuit threshold |
-| `ProviderExceptionHandlerTests` | Passes | Verifies the JSON error contract, correlation header, and unsafe-ID replacement |
+| `GlobalExceptionHandlerTests` | Passes | Verifies provider, framework-client, and unexpected-error contracts plus correlation handling |
+| `HttpRequestLoggingTests` | Passes | Verifies one terminal structured event for success, unknown-route, provider-failure, and unexpected-failure requests |
 | `HenrikDevServiceTests` | Passes | Verifies aggregation using the production history size |
 | `StatsServiceApplicationTests` | Passes | Verifies that the Spring context starts and binds both providers' resilience defaults |
 
-Observed total: 12 tests executed, 0 failures, and 0 errors. There is still no end-to-end test against real provider environments.
+Observed total: 19 tests executed, 0 failures, and 0 errors. There is still no end-to-end test against real provider environments.
 
 ### JVM packaging
 
@@ -523,14 +530,16 @@ Changing `PORT` to a value other than `8082` without also updating `STATS_SERVIC
 
 ## Logs and diagnostics
 
-Spring Boot writes Logstash-compatible JSON logs to stdout/stderr by default, which Docker captures. Provider resilience emits these structured events:
+Spring Boot writes Logstash-compatible JSON logs to stdout/stderr by default, which Docker captures. Every inbound HTTP request emits exactly one terminal `http.request_completed` event, including successful responses, redirects, client errors, unknown routes, provider failures, and unexpected errors. Its common fields are `http_method`, `path`, `route` when one matched, `http_status`, `outcome`, and `duration_ms`.
+
+For error responses, that same event adds `error_code` and exception context when available. Provider failures also add `provider`, `operation`, and `upstream_status`. Responses below `500` are logged at `INFO`; `5xx` responses are logged at `ERROR` with the exception stack trace. Request bodies, query values, headers, credentials, and provider payloads are never included.
+
+Provider resilience emits only non-terminal operational events:
 
 - `provider.retry_scheduled`, with the provider, operation, error code, retry number, and selected jittered delay.
 - `provider.circuit_state_changed`, with the provider and previous/new circuit states.
-- `provider.request_failed` at the client boundary, with `provider`, `operation`, `error_code`, `upstream_status`, `duration_ms`, `exception_type`, and `circuit_state`.
-- `provider.error_response` when the failure becomes an API response, with `provider`, `operation`, `error_code`, `upstream_status`, `http_status`, and `exception_type`.
 
-`correlation_id` is supplied through the logging MDC for these events, including provider calls executed on HenrikDev virtual threads. API keys, authorization headers, and provider response bodies are not recorded. Set `LOGGING_STRUCTURED_FORMAT_CONSOLE` to an empty value when human-readable local console output is preferred.
+The former `provider.request_failed` and `provider.error_response` terminal events were removed so one failure cannot produce duplicate final records. `correlation_id` is supplied through the logging MDC for the terminal event and resilience events, including provider calls executed on HenrikDev virtual threads. Structured stack traces are capped at 4096 characters by default and can be adjusted with `LOGGING_STACKTRACE_MAX_LENGTH`. Set `LOGGING_STRUCTURED_FORMAT_CONSOLE` to an empty value when human-readable local console output is preferred.
 
 From an SSM session on the EC2 instance:
 

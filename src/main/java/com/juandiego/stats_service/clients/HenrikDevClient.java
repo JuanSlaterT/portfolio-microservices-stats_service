@@ -6,12 +6,9 @@ import java.net.SocketTimeoutException;
 import java.net.http.HttpTimeoutException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -35,8 +32,6 @@ import tools.jackson.databind.json.JsonMapper;
 
 @Component
 public class HenrikDevClient {
-
-    private static final Logger LOGGER = LoggerFactory.getLogger(HenrikDevClient.class);
     private static final String OPERATION_ACCOUNT_PROFILE = "getAccountProfile";
     private static final String OPERATION_MMR = "getMmr";
     private static final String OPERATION_MATCHES = "getMatches";
@@ -347,20 +342,14 @@ public class HenrikDevClient {
     }
 
     private <T> T execute(String operation, Supplier<T> request) {
-        long startedAt = System.nanoTime();
         try {
             return resiliencePolicy.execute(() -> executeAttempt(operation, request));
         } catch (CallNotPermittedException exception) {
-            HenrikDevServiceUnavailableException providerException = providerException(
+            throw providerException(
                     operation,
                     ProviderFailureType.CIRCUIT_OPEN,
                     null,
                     exception);
-            logFailure(providerException, startedAt);
-            throw providerException;
-        } catch (ProviderServiceException exception) {
-            logFailure(exception, startedAt);
-            throw exception;
         }
     }
 
@@ -427,28 +416,6 @@ public class HenrikDevClient {
             current = current.getCause();
         }
         return false;
-    }
-
-    private void logFailure(ProviderServiceException exception, long startedAt) {
-        long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
-        LOGGER.atError()
-                .addKeyValue("event", "provider.request_failed")
-                .addKeyValue("provider", exception.getProvider())
-                .addKeyValue("operation", exception.getOperation())
-                .addKeyValue("error_code", exception.getFailureType().getCode())
-                .addKeyValue("upstream_status", exception.getUpstreamStatus())
-                .addKeyValue("duration_ms", durationMs)
-                .addKeyValue("exception_type", rootCauseType(exception))
-                .addKeyValue("circuit_state", resiliencePolicy.getCircuitState())
-                .log("External provider request failed");
-    }
-
-    private String rootCauseType(Throwable exception) {
-        Throwable current = exception;
-        while (current.getCause() != null && current.getCause() != current) {
-            current = current.getCause();
-        }
-        return current.getClass().getName();
     }
 
     private record ParsedStats(
